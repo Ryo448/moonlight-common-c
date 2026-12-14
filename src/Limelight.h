@@ -466,6 +466,11 @@ typedef void(*ConnListenerSetMotionEventState)(uint16_t controllerNumber, uint8_
 // This callback is invoked to set a controller's RGB LED (if present).
 typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b);
 
+// This callback is invoked to update the local cursor shape from the host (Velvet Local Cursor Protocol).
+typedef void(*ConnListenerSetCursorShape)(bool visible, uint16_t width, uint16_t height,
+                                          int16_t hotspotX, int16_t hotspotY, uint32_t shapeHash,
+                                          const uint8_t* rgbaData, uint32_t rgbaLength);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -479,6 +484,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerRumbleTriggers rumbleTriggers;
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
+    ConnListenerSetCursorShape setCursorShape;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -635,6 +641,38 @@ int LiSendMouseMoveAsMousePositionEvent(short deltaX, short deltaY, short refere
 #define LI_ROT_UNKNOWN 0xFFFF
 int LiSendTouchEvent(uint8_t eventType, uint32_t pointerId, float x, float y, float pressureOrDistance,
                      float contactAreaMajor, float contactAreaMinor, uint16_t rotation);
+
+// Sends an atomic multi-touch frame to a host that supports LI_FF_VELVET_MULTI_TOUCH.
+// Each frame contains all active contacts sampled at the same instant.
+#define LI_TOUCH_FRAME_KIND_MOVE       0x01
+#define LI_TOUCH_FRAME_KIND_TRANSITION 0x02
+#define LI_TOUCH_FRAME_KIND_CANCEL_ALL 0x03
+
+#define LI_TOUCH_CONTACT_STATE_DOWN        0x01
+#define LI_TOUCH_CONTACT_STATE_MOVE        0x02
+#define LI_TOUCH_CONTACT_STATE_UP          0x04
+#define LI_TOUCH_CONTACT_STATE_CANCEL      0x08
+#define LI_TOUCH_CONTACT_STATE_HOVER       0x10
+#define LI_TOUCH_CONTACT_STATE_HOVER_LEAVE 0x20
+#define LI_TOUCH_CONTACT_STATE_MASK        0x3F
+#define LI_TOUCH_CONTACT_FLAG_HAS_PRESSURE 0x40
+#define LI_TOUCH_CONTACT_FLAG_HAS_AREA     0x80
+
+#define LI_TOUCH_FRAME_MAX_CONTACTS 10
+
+typedef struct _LI_TOUCH_FRAME_CONTACT {
+    uint32_t pointerId;
+    uint8_t state;
+    uint16_t rotation;
+    float x;
+    float y;
+    float pressureOrDistance;
+    float contactAreaMajor;
+    float contactAreaMinor;
+} LI_TOUCH_FRAME_CONTACT, *PLI_TOUCH_FRAME_CONTACT;
+
+int LiSendTouchFrameEvent(uint8_t frameKind, uint32_t generation, uint32_t timestampUs,
+                          const LI_TOUCH_FRAME_CONTACT* contacts, uint8_t contactCount);
 
 // This function is similar to LiSendTouchEvent() but allows additional parameters relevant for pen
 // input, including tilt and buttons. Tilt is in degrees from vertical in Z dimension (perpendicular
@@ -943,7 +981,12 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_VELVET_LOCAL_CURSOR     0x00010000 // Velvet Local Cursor Protocol supported
+#define LI_FF_VELVET_MULTI_TOUCH      0x00020000 // LiSendTouchFrameEvent() atomic multi-touch supported
 uint32_t LiGetHostFeatureFlags(void);
+
+// Enables or disables Velvet Local Cursor mode on a host that supports LI_FF_VELVET_LOCAL_CURSOR.
+int LiSendLocalCursorMode(bool enabled);
 
 #ifdef __cplusplus
 }

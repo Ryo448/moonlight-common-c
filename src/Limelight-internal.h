@@ -87,6 +87,8 @@ extern uint32_t EncryptionFeaturesEnabled;
 // Client feature flags for x-ml-general.featureFlags SDP attribute
 #define ML_FF_FEC_STATUS 0x01 // Client sends SS_FRAME_FEC_STATUS for frame losses
 #define ML_FF_SESSION_ID_V1 0x02 // Client supports X-SS-Ping-Payload and X-SS-Connect-Data
+#define ML_FF_VELVET_LOCAL_CURSOR 0x00010000 // Client supports Velvet Local Cursor Protocol
+#define ML_FF_VELVET_MULTI_TOUCH 0x00020000 // Client supports Velvet Multi-Touch Frame v1
 
 #define UDP_RECV_POLL_TIMEOUT_MS 100
 

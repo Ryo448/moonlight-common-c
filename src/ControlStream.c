@@ -62,6 +62,16 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t g;
             uint8_t b;
         } setControllerLed;
+        struct {
+            bool visible;
+            uint16_t width;
+            uint16_t height;
+            int16_t hotspotX;
+            int16_t hotspotY;
+            uint32_t shapeHash;
+            uint32_t rgbaLength;
+            uint8_t* rgbaData;
+        } setCursorShape;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -118,6 +128,14 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_RUMBLE_TRIGGER_DATA 9
 #define IDX_SET_MOTION_EVENT 10
 #define IDX_SET_RGB_LED 11
+#define IDX_CURSOR_SHAPE 12
+#define IDX_SET_LOCAL_CURSOR_MODE 13
+
+#define VELVET_CURSOR_HEADER_SIZE 14
+#define VELVET_CURSOR_MAX_DIM 96
+#define VELVET_CURSOR_FLAG_VISIBLE 0x01
+#define VELVET_CURSOR_FLAG_HAS_IMAGE 0x02
+#define VELVET_CURSOR_FORMAT_RGBA8888 0x00
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -135,6 +153,8 @@ static const short packetTypesGen3[] = {
     -1,     // Rumble triggers (unused)
     -1,     // Set motion event (unused)
     -1,     // Set RGB LED (unused)
+    -1,     // Cursor shape (unused)
+    -1,     // Set local cursor mode (unused)
 };
 static const short packetTypesGen4[] = {
     0x0606, // Request IDR frame
@@ -149,6 +169,8 @@ static const short packetTypesGen4[] = {
     -1,     // Rumble triggers (unused)
     -1,     // Set motion event (unused)
     -1,     // Set RGB LED (unused)
+    -1,     // Cursor shape (unused)
+    -1,     // Set local cursor mode (unused)
 };
 static const short packetTypesGen5[] = {
     0x0305, // Start A
@@ -163,6 +185,8 @@ static const short packetTypesGen5[] = {
     -1,     // Rumble triggers (unused)
     -1,     // Set motion event (unused)
     -1,     // Set RGB LED (unused)
+    -1,     // Cursor shape (unused)
+    -1,     // Set local cursor mode (unused)
 };
 static const short packetTypesGen7[] = {
     0x0305, // Start A
@@ -177,6 +201,8 @@ static const short packetTypesGen7[] = {
     -1,     // Rumble triggers (unused)
     -1,     // Set motion event (unused)
     -1,     // Set RGB LED (unused)
+    -1,     // Cursor shape (unused)
+    -1,     // Set local cursor mode (unused)
 };
 static const short packetTypesGen7Enc[] = {
     0x0302, // Request IDR frame
@@ -191,6 +217,8 @@ static const short packetTypesGen7Enc[] = {
     0x5500, // Rumble triggers (Sunshine protocol extension)
     0x5501, // Set motion event (Sunshine protocol extension)
     0x5502, // Set RGB LED (Sunshine protocol extension)
+    0x5560, // Cursor shape (Velvet Local Cursor Protocol)
+    0x5561, // Set local cursor mode (Velvet Local Cursor Protocol)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -605,6 +633,13 @@ static bool decryptControlMessageToV1(PNVCTL_ENCRYPTED_PACKET_HEADER encPacket, 
                            ((unsigned char*)(encPacket + 1)) + AES_GCM_TAG_LENGTH, plaintextLength, // The ciphertext is after the tag
                            (unsigned char*)*packet, &plaintextLength)) {
         free(*packet);
+        *packet = NULL;
+        return false;
+    }
+
+    if (plaintextLength < (int)sizeof(NVCTL_ENET_PACKET_HEADER_V2)) {
+        free(*packet);
+        *packet = NULL;
         return false;
     }
 
@@ -657,33 +692,54 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
     if (encryptedControlStream) {
         PNVCTL_ENCRYPTED_PACKET_HEADER encPacket;
         PNVCTL_ENET_PACKET_HEADER_V2 packet;
-        char tempBuffer[256];
+        char tempBuffer[1088];
+        char* heapBuffer = NULL;
+        size_t plaintextSize = sizeof(*packet) + paylen;
 
         enetPacket = enet_packet_create(NULL,
-                                        sizeof(*encPacket) + AES_GCM_TAG_LENGTH + sizeof(*packet) + paylen,
+                                        sizeof(*encPacket) + AES_GCM_TAG_LENGTH + plaintextSize,
                                         flags);
         if (enetPacket == NULL) {
             return false;
+        }
+
+        if (plaintextSize > sizeof(tempBuffer)) {
+            heapBuffer = malloc(plaintextSize);
+            if (heapBuffer == NULL) {
+                enet_packet_destroy(enetPacket);
+                return false;
+            }
+            packet = (PNVCTL_ENET_PACKET_HEADER_V2)heapBuffer;
+        }
+        else {
+            packet = (PNVCTL_ENET_PACKET_HEADER_V2)tempBuffer;
         }
 
         // We (ab)use the enetMutex to protect currentEnetSequenceNumber and the cipherContext
         // used inside encryptControlMessage().
         PltLockMutex(&enetMutex);
 
+        if (stopping || peer == NULL || client == NULL) {
+            free(heapBuffer);
+            enet_packet_destroy(enetPacket);
+            PltUnlockMutex(&enetMutex);
+            return false;
+        }
+
         encPacket = (PNVCTL_ENCRYPTED_PACKET_HEADER)enetPacket->data;
         encPacket->encryptedHeaderType = 0x0001;
-        encPacket->length = sizeof(encPacket->seq) + AES_GCM_TAG_LENGTH + sizeof(*packet) + paylen;
+        encPacket->length = (unsigned short)(sizeof(encPacket->seq) + AES_GCM_TAG_LENGTH + plaintextSize);
         encPacket->seq = currentEnetSequenceNumber++;
 
         // Construct the plaintext data for encryption
-        LC_ASSERT(sizeof(*packet) + paylen < sizeof(tempBuffer));
-        packet = (PNVCTL_ENET_PACKET_HEADER_V2)tempBuffer;
         packet->type = ptype;
         packet->payloadLength = paylen;
         memcpy(&packet[1], payload, paylen);
 
         // Encrypt the data into the final packet (and byteswap for BE machines)
-        if (!encryptControlMessage(encPacket, packet)) {
+        bool encrypted = encryptControlMessage(encPacket, packet);
+        free(heapBuffer);
+        if (!encrypted) {
             Limelog("Failed to encrypt control stream message\n");
             enet_packet_destroy(enetPacket);
             PltUnlockMutex(&enetMutex);
@@ -705,6 +761,12 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
         memcpy(&packet[1], payload, paylen);
 
         PltLockMutex(&enetMutex);
+
+        if (stopping || peer == NULL || client == NULL) {
+            enet_packet_destroy(enetPacket);
+            PltUnlockMutex(&enetMutex);
+            return false;
+        }
     }
 
     volatile bool packetFreed = false;
@@ -956,6 +1018,17 @@ static void asyncCallbackThreadFunc(void* context) {
                                                   queuedCb->data.setMotionEventState.motionType,
                                                   queuedCb->data.setMotionEventState.reportRateHz);
             break;
+
+        case IDX_CURSOR_SHAPE:
+            ListenerCallbacks.setCursorShape(queuedCb->data.setCursorShape.visible,
+                                             queuedCb->data.setCursorShape.width,
+                                             queuedCb->data.setCursorShape.height,
+                                             queuedCb->data.setCursorShape.hotspotX,
+                                             queuedCb->data.setCursorShape.hotspotY,
+                                             queuedCb->data.setCursorShape.shapeHash,
+                                             queuedCb->data.setCursorShape.rgbaData,
+                                             queuedCb->data.setCursorShape.rgbaLength);
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -971,7 +1044,8 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == packetTypes[IDX_RUMBLE_TRIGGER_DATA] ||
            packetType == packetTypes[IDX_SET_MOTION_EVENT] ||
            packetType == packetTypes[IDX_SET_RGB_LED] ||
-           packetType == packetTypes[IDX_HDR_INFO];
+           packetType == packetTypes[IDX_HDR_INFO] ||
+           packetType == packetTypes[IDX_CURSOR_SHAPE];
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
@@ -980,6 +1054,86 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
     int err;
 
     LC_ASSERT(needsAsyncCallback(ctlHdr->type));
+
+    if (ctlHdr->type == packetTypes[IDX_CURSOR_SHAPE]) {
+        int payloadLength = packetLength - (int)sizeof(*ctlHdr);
+        if (payloadLength < VELVET_CURSOR_HEADER_SIZE) {
+            Limelog("Discarding runt cursor shape packet: %d < %d\n", payloadLength, VELVET_CURSOR_HEADER_SIZE);
+            return;
+        }
+
+        BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), payloadLength, BYTE_ORDER_LITTLE);
+
+        uint8_t flags = 0;
+        uint8_t format = 0;
+        uint16_t width = 0;
+        uint16_t height = 0;
+        uint16_t rawHotspotX = 0;
+        uint16_t rawHotspotY = 0;
+        uint32_t shapeHash = 0;
+
+        if (!BbGet8(&bb, &flags) ||
+            !BbGet8(&bb, &format) ||
+            !BbGet16(&bb, &width) ||
+            !BbGet16(&bb, &height) ||
+            !BbGet16(&bb, &rawHotspotX) ||
+            !BbGet16(&bb, &rawHotspotY) ||
+            !BbGet32(&bb, &shapeHash)) {
+            Limelog("Failed to parse cursor shape header\n");
+            return;
+        }
+
+        bool visible = (flags & VELVET_CURSOR_FLAG_VISIBLE) != 0;
+        bool hasImage = (flags & VELVET_CURSOR_FLAG_HAS_IMAGE) != 0;
+        uint32_t rgbaLength = 0;
+
+        if (hasImage) {
+            if (format != VELVET_CURSOR_FORMAT_RGBA8888) {
+                Limelog("Unsupported cursor shape pixel format: %u\n", format);
+                return;
+            }
+            if (width == 0 || height == 0 || width > VELVET_CURSOR_MAX_DIM || height > VELVET_CURSOR_MAX_DIM) {
+                Limelog("Invalid cursor shape dimensions: %ux%u\n", width, height);
+                return;
+            }
+            rgbaLength = (uint32_t)width * (uint32_t)height * 4U;
+            if (payloadLength - VELVET_CURSOR_HEADER_SIZE < (int)rgbaLength) {
+                Limelog("Truncated cursor shape payload: have %d, need %u\n",
+                        payloadLength - VELVET_CURSOR_HEADER_SIZE, rgbaLength);
+                return;
+            }
+        }
+
+        queuedCb = malloc(sizeof(*queuedCb) + rgbaLength);
+        if (!queuedCb) {
+            return;
+        }
+
+        queuedCb->typeIndex = IDX_CURSOR_SHAPE;
+        queuedCb->data.setCursorShape.visible = visible;
+        queuedCb->data.setCursorShape.width = width;
+        queuedCb->data.setCursorShape.height = height;
+        queuedCb->data.setCursorShape.hotspotX = (int16_t)rawHotspotX;
+        queuedCb->data.setCursorShape.hotspotY = (int16_t)rawHotspotY;
+        queuedCb->data.setCursorShape.shapeHash = shapeHash;
+        queuedCb->data.setCursorShape.rgbaLength = rgbaLength;
+        if (rgbaLength > 0) {
+            queuedCb->data.setCursorShape.rgbaData = (uint8_t*)(queuedCb + 1);
+            memcpy(queuedCb->data.setCursorShape.rgbaData,
+                   ((const uint8_t*)ctlHdr) + sizeof(*ctlHdr) + VELVET_CURSOR_HEADER_SIZE,
+                   rgbaLength);
+        }
+        else {
+            queuedCb->data.setCursorShape.rgbaData = NULL;
+        }
+
+        err = LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry);
+        if (err != LBQ_SUCCESS) {
+            Limelog("Failed to queue cursor shape callback: %d\n", err);
+            free(queuedCb);
+        }
+        return;
+    }
 
     queuedCb = malloc(sizeof(*queuedCb));
     if (!queuedCb) {
@@ -1969,4 +2123,33 @@ bool LiGetHdrMetadata(PSS_HDR_METADATA metadata) {
 
     *metadata = hdrMetadata;
     return true;
+}
+
+int LiSendLocalCursorMode(bool enabled) {
+    if (!(SunshineFeatureFlags & LI_FF_VELVET_LOCAL_CURSOR)) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (!encryptedControlStream || packetTypes == NULL || packetTypes[IDX_SET_LOCAL_CURSOR_MODE] == -1) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (stopping || peer == NULL || client == NULL) {
+        return -1;
+    }
+
+    uint8_t payload[2];
+    payload[0] = enabled ? 1 : 0;
+    payload[1] = 0;
+
+    if (!sendMessageAndForget(packetTypes[IDX_SET_LOCAL_CURSOR_MODE],
+                              sizeof(payload),
+                              payload,
+                              CTRL_CHANNEL_GENERIC,
+                              ENET_PACKET_FLAG_RELIABLE,
+                              false)) {
+        return -1;
+    }
+
+    return 0;
 }

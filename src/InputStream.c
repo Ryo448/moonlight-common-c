@@ -40,7 +40,7 @@ static struct {
 
 #define CLAMP(val, min, max) (((val) < (min)) ? (min) : (((val) > (max)) ? (max) : (val)))
 
-#define MAX_INPUT_PACKET_SIZE 128
+#define MAX_INPUT_PACKET_SIZE 1088
 #define INPUT_STREAM_TIMEOUT_SEC 10
 
 #define MAX_QUEUED_INPUT_PACKETS 150
@@ -88,9 +88,20 @@ typedef struct _PACKET_HOLDER {
         SS_CONTROLLER_TOUCH_PACKET controllerTouch;
         SS_CONTROLLER_MOTION_PACKET controllerMotion;
         SS_CONTROLLER_BATTERY_PACKET controllerBattery;
+        SS_TOUCH_FRAME_PACKET_HEADER touchFrameHeader;
         NV_UNICODE_PACKET unicode;
     } packet;
 } PACKET_HOLDER, *PPACKET_HOLDER;
+
+typedef struct _TOUCH_FRAME_HISTORY_ENTRY {
+    uint32_t generation;
+    uint16_t length;
+    uint8_t bytes[sizeof(SS_TOUCH_FRAME_HEADER) + SS_TOUCH_FRAME_MAX_CONTACTS * sizeof(SS_TOUCH_FRAME_CONTACT)];
+} TOUCH_FRAME_HISTORY_ENTRY;
+
+static uint32_t nextTouchFrameSequence;
+static TOUCH_FRAME_HISTORY_ENTRY touchFrameHistory[SS_TOUCH_FRAME_MAX_HISTORY_FRAMES];
+static uint8_t touchFrameHistoryCount;
 
 // Initializes the input stream
 int initializeInputStream(void) {
@@ -121,6 +132,9 @@ int initializeInputStream(void) {
     memset(currentGamepadSensorState, 0, sizeof(currentGamepadSensorState));
     memset(&currentRelativeMouseState, 0, sizeof(currentRelativeMouseState));
     memset(&currentAbsoluteMouseState, 0, sizeof(currentAbsoluteMouseState));
+    nextTouchFrameSequence = 1;
+    touchFrameHistoryCount = 0;
+    memset(touchFrameHistory, 0, sizeof(touchFrameHistory));
     PltCreateMutex(&batchedInputMutex);
 
     return 0;
@@ -196,7 +210,7 @@ static void freePacketHolder(PPACKET_HOLDER holder) {
     LC_ASSERT(holder->packet.header.size != 0);
 
     // Place the packet holder back into the free list if it's a standard size entry
-    if (PACKET_SIZE(holder) > (int)sizeof(*holder) || LbqOfferQueueItem(&packetHolderFreeList, holder, &holder->entry) != LBQ_SUCCESS) {
+    if (PACKET_SIZE(holder) > (int)sizeof(holder->packet) || LbqOfferQueueItem(&packetHolderFreeList, holder, &holder->entry) != LBQ_SUCCESS) {
         free(holder);
     }
 }
@@ -1337,6 +1351,168 @@ int LiSendTouchEvent(uint8_t eventType, uint32_t pointerId, float x, float y, fl
     floatToNetfloat(pressureOrDistance, holder->packet.touch.pressureOrDistance);
     floatToNetfloat(contactAreaMajor, holder->packet.touch.contactAreaMajor);
     floatToNetfloat(contactAreaMinor, holder->packet.touch.contactAreaMinor);
+
+    err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
+    if (err != LBQ_SUCCESS) {
+        LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
+        Limelog("Input queue reached maximum size limit\n");
+        freePacketHolder(holder);
+    }
+
+    return err;
+}
+
+static float clampNormalizedTouchValue(float value) {
+    if (value >= 0.0f && value <= 1.0f) {
+        return value;
+    }
+    if (value > 1.0f) {
+        return 1.0f;
+    }
+    return 0.0f;
+}
+
+int LiSendTouchFrameEvent(uint8_t frameKind, uint32_t generation, uint32_t timestampUs,
+                          const LI_TOUCH_FRAME_CONTACT* contacts, uint8_t contactCount) {
+    PPACKET_HOLDER holder;
+    uint8_t currentFrameBytes[sizeof(SS_TOUCH_FRAME_HEADER) + SS_TOUCH_FRAME_MAX_CONTACTS * sizeof(SS_TOUCH_FRAME_CONTACT)];
+    PSS_TOUCH_FRAME_HEADER frameHdr;
+    PSS_TOUCH_FRAME_CONTACT wireContacts;
+    PSS_TOUCH_FRAME_PACKET_HEADER pktHdr;
+    uint8_t* dstPtr;
+    uint32_t currentFrameLen;
+    uint32_t totalBytes;
+    int extraLen;
+    uint8_t frameCount;
+    uint8_t historyStartIdx;
+    uint8_t i;
+    int err;
+
+    if (!initialized) {
+        return -2;
+    }
+
+    if (!(SunshineFeatureFlags & LI_FF_VELVET_MULTI_TOUCH)) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (frameKind == LI_TOUCH_FRAME_KIND_CANCEL_ALL) {
+        if (contactCount != 0) {
+            return -3;
+        }
+    }
+    else if (frameKind == LI_TOUCH_FRAME_KIND_MOVE || frameKind == LI_TOUCH_FRAME_KIND_TRANSITION) {
+        if (contacts == NULL || contactCount == 0 || contactCount > SS_TOUCH_FRAME_MAX_CONTACTS) {
+            return -3;
+        }
+    }
+    else {
+        return -3;
+    }
+
+    currentFrameLen = (uint32_t)(sizeof(SS_TOUCH_FRAME_HEADER) + contactCount * sizeof(SS_TOUCH_FRAME_CONTACT));
+
+    PltLockMutex(&batchedInputMutex);
+
+    if (nextTouchFrameSequence == 0) {
+        nextTouchFrameSequence = 1;
+    }
+
+    frameHdr = (PSS_TOUCH_FRAME_HEADER)currentFrameBytes;
+    frameHdr->kind = frameKind;
+    frameHdr->contactCount = contactCount;
+    frameHdr->reserved = 0;
+    frameHdr->sequence = LE32(nextTouchFrameSequence++);
+    frameHdr->generation = LE32(generation);
+    frameHdr->timestampUs = LE32(timestampUs);
+
+    wireContacts = (PSS_TOUCH_FRAME_CONTACT)(currentFrameBytes + sizeof(SS_TOUCH_FRAME_HEADER));
+    for (i = 0; i < contactCount; i++) {
+        wireContacts[i].pointerId = LE32(contacts[i].pointerId);
+        wireContacts[i].state = contacts[i].state;
+        wireContacts[i].reserved = 0;
+        wireContacts[i].rotation = LE16(contacts[i].rotation);
+        floatToNetfloat(clampNormalizedTouchValue(contacts[i].x), wireContacts[i].x);
+        floatToNetfloat(clampNormalizedTouchValue(contacts[i].y), wireContacts[i].y);
+        floatToNetfloat(clampNormalizedTouchValue(contacts[i].pressureOrDistance), wireContacts[i].pressureOrDistance);
+        floatToNetfloat(clampNormalizedTouchValue(contacts[i].contactAreaMajor), wireContacts[i].contactAreaMajor);
+        floatToNetfloat(clampNormalizedTouchValue(contacts[i].contactAreaMinor), wireContacts[i].contactAreaMinor);
+    }
+
+    totalBytes = (uint32_t)(sizeof(NV_INPUT_HEADER) + sizeof(SS_TOUCH_FRAME_PACKET_HEADER) + currentFrameLen);
+    frameCount = 1;
+    historyStartIdx = touchFrameHistoryCount;
+
+    if (frameKind == LI_TOUCH_FRAME_KIND_MOVE) {
+        // Prepend up to SS_TOUCH_FRAME_MAX_HISTORY_FRAMES recent MOVE frames from the same generation,
+        // checked newest-to-oldest to maximize recent continuity within the packet budget.
+        int idx = (int)touchFrameHistoryCount - 1;
+        while (idx >= 0) {
+            const TOUCH_FRAME_HISTORY_ENTRY* entry = &touchFrameHistory[idx];
+            if (entry->generation != generation ||
+                entry->length == 0 ||
+                totalBytes + entry->length > SS_TOUCH_FRAME_MAX_PACKET_SIZE) {
+                break;
+            }
+            totalBytes += entry->length;
+            frameCount++;
+            historyStartIdx = (uint8_t)idx;
+            idx--;
+        }
+    }
+    else {
+        // Transitions and cancellations clear the prior move-history redundancy buffer
+        touchFrameHistoryCount = 0;
+        historyStartIdx = 0;
+    }
+
+    extraLen = (totalBytes > (uint32_t)sizeof(holder->packet)) ? (int)(totalBytes - (uint32_t)sizeof(holder->packet)) : 0;
+    holder = allocatePacketHolder(extraLen);
+    if (holder == NULL) {
+        PltUnlockMutex(&batchedInputMutex);
+        return -1;
+    }
+
+    holder->channelId = CTRL_CHANNEL_TOUCH;
+    holder->enetPacketFlags = (frameKind == LI_TOUCH_FRAME_KIND_MOVE) ? 0 : ENET_PACKET_FLAG_RELIABLE;
+    holder->packet.header.size = BE32(totalBytes - sizeof(uint32_t));
+    holder->packet.header.magic = LE32(SS_TOUCH_FRAME_MAGIC);
+
+    dstPtr = ((uint8_t*)&holder->packet) + sizeof(NV_INPUT_HEADER);
+    pktHdr = (PSS_TOUCH_FRAME_PACKET_HEADER)dstPtr;
+    pktHdr->version = SS_TOUCH_FRAME_VERSION;
+    pktHdr->frameCount = frameCount;
+    pktHdr->flags = 0;
+    dstPtr += sizeof(SS_TOUCH_FRAME_PACKET_HEADER);
+
+    if (frameKind == LI_TOUCH_FRAME_KIND_MOVE) {
+        for (i = historyStartIdx; i < touchFrameHistoryCount; i++) {
+            memcpy(dstPtr, touchFrameHistory[i].bytes, touchFrameHistory[i].length);
+            dstPtr += touchFrameHistory[i].length;
+        }
+    }
+
+    memcpy(dstPtr, currentFrameBytes, currentFrameLen);
+
+    if (frameKind == LI_TOUCH_FRAME_KIND_MOVE) {
+        if (touchFrameHistoryCount < SS_TOUCH_FRAME_MAX_HISTORY_FRAMES) {
+            touchFrameHistory[touchFrameHistoryCount].generation = generation;
+            touchFrameHistory[touchFrameHistoryCount].length = (uint16_t)currentFrameLen;
+            memcpy(touchFrameHistory[touchFrameHistoryCount].bytes, currentFrameBytes, currentFrameLen);
+            touchFrameHistoryCount++;
+        }
+        else {
+            if (SS_TOUCH_FRAME_MAX_HISTORY_FRAMES > 1) {
+                memmove(&touchFrameHistory[0], &touchFrameHistory[1],
+                        sizeof(TOUCH_FRAME_HISTORY_ENTRY) * (SS_TOUCH_FRAME_MAX_HISTORY_FRAMES - 1));
+            }
+            touchFrameHistory[SS_TOUCH_FRAME_MAX_HISTORY_FRAMES - 1].generation = generation;
+            touchFrameHistory[SS_TOUCH_FRAME_MAX_HISTORY_FRAMES - 1].length = (uint16_t)currentFrameLen;
+            memcpy(touchFrameHistory[SS_TOUCH_FRAME_MAX_HISTORY_FRAMES - 1].bytes, currentFrameBytes, currentFrameLen);
+        }
+    }
+
+    PltUnlockMutex(&batchedInputMutex);
 
     err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
     if (err != LBQ_SUCCESS) {

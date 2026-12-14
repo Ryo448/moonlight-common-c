@@ -195,4 +195,38 @@ typedef struct _SS_CONTROLLER_BATTERY_PACKET {
     uint8_t zero[1]; // Alignment/reserved
 } SS_CONTROLLER_BATTERY_PACKET, *PSS_CONTROLLER_BATTERY_PACKET;
 
+#define SS_TOUCH_FRAME_MAGIC 0x55000060
+#define SS_TOUCH_FRAME_VERSION 1
+#define SS_TOUCH_FRAME_MAX_CONTACTS 10
+#define SS_TOUCH_FRAME_MAX_FRAMES_PER_PACKET 3
+#define SS_TOUCH_FRAME_MAX_HISTORY_FRAMES (SS_TOUCH_FRAME_MAX_FRAMES_PER_PACKET - 1)
+#define SS_TOUCH_FRAME_MAX_PACKET_SIZE 1024
+
+typedef struct _SS_TOUCH_FRAME_PACKET_HEADER {
+    uint8_t version;
+    uint8_t frameCount;
+    uint16_t flags;
+} SS_TOUCH_FRAME_PACKET_HEADER, *PSS_TOUCH_FRAME_PACKET_HEADER;
+
+typedef struct _SS_TOUCH_FRAME_HEADER {
+    uint8_t kind;
+    uint8_t contactCount;
+    uint16_t reserved;
+    uint32_t sequence;
+    uint32_t generation;
+    uint32_t timestampUs;
+} SS_TOUCH_FRAME_HEADER, *PSS_TOUCH_FRAME_HEADER;
+
+typedef struct _SS_TOUCH_FRAME_CONTACT {
+    uint32_t pointerId;
+    uint8_t state;
+    uint8_t reserved;
+    uint16_t rotation;
+    netfloat x;
+    netfloat y;
+    netfloat pressureOrDistance;
+    netfloat contactAreaMajor;
+    netfloat contactAreaMinor;
+} SS_TOUCH_FRAME_CONTACT, *PSS_TOUCH_FRAME_CONTACT;
+
 #pragma pack(pop)

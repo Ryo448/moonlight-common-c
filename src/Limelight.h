@@ -471,6 +471,9 @@ typedef void(*ConnListenerSetCursorShape)(bool visible, uint16_t width, uint16_t
                                           int16_t hotspotX, int16_t hotspotY, uint32_t shapeHash,
                                           const uint8_t* rgbaData, uint32_t rgbaLength);
 
+// This callback is invoked when clipboard text arrives from the host (Velvet Clipboard Sync v1).
+typedef void(*ConnListenerSetClipboardText)(const char* utf8Text, uint32_t length, uint8_t flags);
+
 typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageStarting stageStarting;
     ConnListenerStageComplete stageComplete;
@@ -485,6 +488,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetMotionEventState setMotionEventState;
     ConnListenerSetControllerLED setControllerLED;
     ConnListenerSetCursorShape setCursorShape;
+    ConnListenerSetClipboardText setClipboardText;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -983,10 +987,14 @@ void LiRequestIdrFrame(void);
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
 #define LI_FF_VELVET_LOCAL_CURSOR     0x00010000 // Velvet Local Cursor Protocol supported
 #define LI_FF_VELVET_MULTI_TOUCH      0x00020000 // LiSendTouchFrameEvent() atomic multi-touch supported
+#define LI_FF_VELVET_CLIPBOARD_SYNC   0x00040000 // Velvet Clipboard Sync v1 supported
 uint32_t LiGetHostFeatureFlags(void);
 
 // Enables or disables Velvet Local Cursor mode on a host that supports LI_FF_VELVET_LOCAL_CURSOR.
 int LiSendLocalCursorMode(bool enabled);
+
+// Enables or disables Velvet Clipboard Sync mode on a host that supports LI_FF_VELVET_CLIPBOARD_SYNC.
+int LiSendClipboardSyncMode(bool enabled);
 
 #ifdef __cplusplus
 }

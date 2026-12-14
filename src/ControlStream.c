@@ -72,6 +72,11 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint32_t rgbaLength;
             uint8_t* rgbaData;
         } setCursorShape;
+        struct {
+            uint8_t* utf8Data;
+            uint32_t length;
+            uint8_t flags;
+        } setClipboardText;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -130,12 +135,19 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 #define IDX_SET_RGB_LED 11
 #define IDX_CURSOR_SHAPE 12
 #define IDX_SET_LOCAL_CURSOR_MODE 13
+#define IDX_CLIPBOARD_TEXT 14
+#define IDX_SET_CLIPBOARD_SYNC_MODE 15
 
 #define VELVET_CURSOR_HEADER_SIZE 14
 #define VELVET_CURSOR_MAX_DIM 96
 #define VELVET_CURSOR_FLAG_VISIBLE 0x01
 #define VELVET_CURSOR_FLAG_HAS_IMAGE 0x02
 #define VELVET_CURSOR_FORMAT_RGBA8888 0x00
+
+#define VELVET_CLIPBOARD_HEADER_SIZE 8
+#define VELVET_CLIPBOARD_VERSION 1
+#define VELVET_CLIPBOARD_FORMAT_UTF8 0
+#define VELVET_CLIPBOARD_MAX_TEXT_BYTES 32768
 
 #define CONTROL_STREAM_TIMEOUT_SEC 10
 #define CONTROL_STREAM_LINGER_TIMEOUT_SEC 2
@@ -155,6 +167,8 @@ static const short packetTypesGen3[] = {
     -1,     // Set RGB LED (unused)
     -1,     // Cursor shape (unused)
     -1,     // Set local cursor mode (unused)
+    -1,     // Clipboard text (unused)
+    -1,     // Set clipboard sync mode (unused)
 };
 static const short packetTypesGen4[] = {
     0x0606, // Request IDR frame
@@ -171,6 +185,8 @@ static const short packetTypesGen4[] = {
     -1,     // Set RGB LED (unused)
     -1,     // Cursor shape (unused)
     -1,     // Set local cursor mode (unused)
+    -1,     // Clipboard text (unused)
+    -1,     // Set clipboard sync mode (unused)
 };
 static const short packetTypesGen5[] = {
     0x0305, // Start A
@@ -187,6 +203,8 @@ static const short packetTypesGen5[] = {
     -1,     // Set RGB LED (unused)
     -1,     // Cursor shape (unused)
     -1,     // Set local cursor mode (unused)
+    -1,     // Clipboard text (unused)
+    -1,     // Set clipboard sync mode (unused)
 };
 static const short packetTypesGen7[] = {
     0x0305, // Start A
@@ -203,6 +221,8 @@ static const short packetTypesGen7[] = {
     -1,     // Set RGB LED (unused)
     -1,     // Cursor shape (unused)
     -1,     // Set local cursor mode (unused)
+    -1,     // Clipboard text (unused)
+    -1,     // Set clipboard sync mode (unused)
 };
 static const short packetTypesGen7Enc[] = {
     0x0302, // Request IDR frame
@@ -219,6 +239,8 @@ static const short packetTypesGen7Enc[] = {
     0x5502, // Set RGB LED (Sunshine protocol extension)
     0x5560, // Cursor shape (Velvet Local Cursor Protocol)
     0x5561, // Set local cursor mode (Velvet Local Cursor Protocol)
+    0x5562, // Clipboard text (Velvet Clipboard Sync v1)
+    0x5563, // Set clipboard sync mode (Velvet Clipboard Sync v1)
 };
 
 static const char requestIdrFrameGen3[] = { 0, 0 };
@@ -1029,6 +1051,13 @@ static void asyncCallbackThreadFunc(void* context) {
                                              queuedCb->data.setCursorShape.rgbaData,
                                              queuedCb->data.setCursorShape.rgbaLength);
             break;
+        case IDX_CLIPBOARD_TEXT:
+            if (ListenerCallbacks.setClipboardText != NULL) {
+                ListenerCallbacks.setClipboardText((const char*)queuedCb->data.setClipboardText.utf8Data,
+                                                   queuedCb->data.setClipboardText.length,
+                                                   queuedCb->data.setClipboardText.flags);
+            }
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1045,7 +1074,8 @@ static bool needsAsyncCallback(unsigned short packetType) {
            packetType == packetTypes[IDX_SET_MOTION_EVENT] ||
            packetType == packetTypes[IDX_SET_RGB_LED] ||
            packetType == packetTypes[IDX_HDR_INFO] ||
-           packetType == packetTypes[IDX_CURSOR_SHAPE];
+           packetType == packetTypes[IDX_CURSOR_SHAPE] ||
+           packetType == packetTypes[IDX_CLIPBOARD_TEXT];
 }
 
 static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLength) {
@@ -1130,6 +1160,65 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         err = LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry);
         if (err != LBQ_SUCCESS) {
             Limelog("Failed to queue cursor shape callback: %d\n", err);
+            free(queuedCb);
+        }
+        return;
+    }
+
+    if (ctlHdr->type == packetTypes[IDX_CLIPBOARD_TEXT]) {
+        int payloadLength = packetLength - (int)sizeof(*ctlHdr);
+        if (payloadLength < VELVET_CLIPBOARD_HEADER_SIZE) {
+            Limelog("Discarding runt clipboard text packet: %d < %d\n", payloadLength, VELVET_CLIPBOARD_HEADER_SIZE);
+            return;
+        }
+
+        BbInitializeWrappedBuffer(&bb, (char*)ctlHdr, sizeof(*ctlHdr), payloadLength, BYTE_ORDER_LITTLE);
+
+        uint8_t version = 0;
+        uint8_t format = 0;
+        uint8_t flags = 0;
+        uint8_t reserved = 0;
+        uint32_t textLength = 0;
+
+        if (!BbGet8(&bb, &version) ||
+            !BbGet8(&bb, &format) ||
+            !BbGet8(&bb, &flags) ||
+            !BbGet8(&bb, &reserved) ||
+            !BbGet32(&bb, &textLength)) {
+            Limelog("Failed to parse clipboard text header\n");
+            return;
+        }
+
+        if (version != VELVET_CLIPBOARD_VERSION || format != VELVET_CLIPBOARD_FORMAT_UTF8) {
+            Limelog("Unsupported clipboard text version=%u format=%u\n", version, format);
+            return;
+        }
+
+        if (textLength > VELVET_CLIPBOARD_MAX_TEXT_BYTES ||
+            payloadLength - VELVET_CLIPBOARD_HEADER_SIZE < (int)textLength) {
+            Limelog("Invalid clipboard text length: %u (payload=%d)\n", textLength, payloadLength);
+            return;
+        }
+
+        queuedCb = malloc(sizeof(*queuedCb) + (size_t)textLength + 1U);
+        if (!queuedCb) {
+            return;
+        }
+
+        queuedCb->typeIndex = IDX_CLIPBOARD_TEXT;
+        queuedCb->data.setClipboardText.flags = flags;
+        queuedCb->data.setClipboardText.length = textLength;
+        queuedCb->data.setClipboardText.utf8Data = (uint8_t*)(queuedCb + 1);
+        if (textLength > 0) {
+            memcpy(queuedCb->data.setClipboardText.utf8Data,
+                   ((const uint8_t*)ctlHdr) + sizeof(*ctlHdr) + VELVET_CLIPBOARD_HEADER_SIZE,
+                   textLength);
+        }
+        queuedCb->data.setClipboardText.utf8Data[textLength] = '\0';
+
+        err = LbqOfferQueueItem(&asyncCallbackQueue, queuedCb, &queuedCb->entry);
+        if (err != LBQ_SUCCESS) {
+            Limelog("Failed to queue clipboard text callback: %d\n", err);
             free(queuedCb);
         }
         return;
@@ -2143,6 +2232,35 @@ int LiSendLocalCursorMode(bool enabled) {
     payload[1] = 0;
 
     if (!sendMessageAndForget(packetTypes[IDX_SET_LOCAL_CURSOR_MODE],
+                              sizeof(payload),
+                              payload,
+                              CTRL_CHANNEL_GENERIC,
+                              ENET_PACKET_FLAG_RELIABLE,
+                              false)) {
+        return -1;
+    }
+
+    return 0;
+}
+
+int LiSendClipboardSyncMode(bool enabled) {
+    if (!(SunshineFeatureFlags & LI_FF_VELVET_CLIPBOARD_SYNC)) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (!encryptedControlStream || packetTypes == NULL || packetTypes[IDX_SET_CLIPBOARD_SYNC_MODE] == -1) {
+        return LI_ERR_UNSUPPORTED;
+    }
+
+    if (stopping || peer == NULL || client == NULL) {
+        return -1;
+    }
+
+    uint8_t payload[2];
+    payload[0] = enabled ? 1 : 0;
+    payload[1] = 0;
+
+    if (!sendMessageAndForget(packetTypes[IDX_SET_CLIPBOARD_SYNC_MODE],
                               sizeof(payload),
                               payload,
                               CTRL_CHANNEL_GENERIC,

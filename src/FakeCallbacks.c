@@ -43,6 +43,7 @@ static void fakeClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t
 static void fakeClSetCursorShape(bool visible, uint16_t width, uint16_t height,
                                  int16_t hotspotX, int16_t hotspotY, uint32_t shapeHash,
                                  const uint8_t* rgbaData, uint32_t rgbaLength) {}
+static void fakeClSetClipboardText(const char* utf8Text, uint32_t length, uint8_t flags) {}
 
 static CONNECTION_LISTENER_CALLBACKS fakeClCallbacks = {
     .stageStarting = fakeClStageStarting,
@@ -58,6 +59,7 @@ static CONNECTION_LISTENER_CALLBACKS fakeClCallbacks = {
     .setMotionEventState = fakeClSetMotionEventState,
     .setControllerLED = fakeClSetControllerLED,
     .setCursorShape = fakeClSetCursorShape,
+    .setClipboardText = fakeClSetClipboardText,
 };
 
 void fixupMissingCallbacks(PDECODER_RENDERER_CALLBACKS* drCallbacks, PAUDIO_RENDERER_CALLBACKS* arCallbacks,
@@ -147,6 +149,9 @@ void fixupMissingCallbacks(PDECODER_RENDERER_CALLBACKS* drCallbacks, PAUDIO_REND
         }
         if ((*clCallbacks)->setCursorShape == NULL) {
             (*clCallbacks)->setCursorShape = fakeClSetCursorShape;
+        }
+        if ((*clCallbacks)->setClipboardText == NULL) {
+            (*clCallbacks)->setClipboardText = fakeClSetClipboardText;
         }
     }
 }

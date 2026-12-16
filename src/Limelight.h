@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -985,6 +986,7 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_REMOTE_MICROPHONE       0x100 // Host accepts Duo-compatible microphone frames
 #define LI_FF_VELVET_LOCAL_CURSOR     0x00010000 // Velvet Local Cursor Protocol supported
 #define LI_FF_VELVET_MULTI_TOUCH      0x00020000 // LiSendTouchFrameEvent() atomic multi-touch supported
 #define LI_FF_VELVET_CLIPBOARD_SYNC   0x00040000 // Velvet Clipboard Sync v1 supported
@@ -995,6 +997,12 @@ int LiSendLocalCursorMode(bool enabled);
 
 // Enables or disables Velvet Clipboard Sync mode on a host that supports LI_FF_VELVET_CLIPBOARD_SYNC.
 int LiSendClipboardSyncMode(bool enabled);
+
+// Returns whether the current host accepts microphone frames over encrypted control v2.
+bool LiCanSendMicrophone(void);
+
+// Sends one Opus mono 48 kHz, 20 ms microphone frame. Use a continuous sequence for the connection.
+int LiSendMicrophoneFrame(uint16_t sequence, uint32_t timestamp, const unsigned char* opus, size_t length);
 
 #ifdef __cplusplus
 }

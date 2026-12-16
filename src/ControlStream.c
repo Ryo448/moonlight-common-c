@@ -2271,3 +2271,34 @@ int LiSendClipboardSyncMode(bool enabled) {
 
     return 0;
 }
+
+bool LiCanSendMicrophone(void) {
+    return IS_SUNSHINE() && encryptedControlStream &&
+           (SunshineFeatureFlags & LI_FF_REMOTE_MICROPHONE) &&
+           (EncryptionFeaturesEnabled & SS_ENC_CONTROL_V2);
+}
+
+int LiSendMicrophoneFrame(uint16_t sequence, uint32_t timestamp, const unsigned char* opus, size_t length) {
+    enum { MIC_FRAME_TYPE = 0x5510, MIC_HEADER_BYTES = 8, MAX_OPUS_BYTES = 1500 };
+
+    if (!LiCanSendMicrophone()) {
+        return LI_ERR_UNSUPPORTED;
+    }
+    if (opus == NULL || length == 0 || length > MAX_OPUS_BYTES) {
+        return -1;
+    }
+
+    unsigned char payload[MIC_HEADER_BYTES + MAX_OPUS_BYTES];
+    payload[0] = (unsigned char)(sequence >> 8);
+    payload[1] = (unsigned char)sequence;
+    payload[2] = (unsigned char)(length >> 8);
+    payload[3] = (unsigned char)length;
+    payload[4] = (unsigned char)(timestamp >> 24);
+    payload[5] = (unsigned char)(timestamp >> 16);
+    payload[6] = (unsigned char)(timestamp >> 8);
+    payload[7] = (unsigned char)timestamp;
+    memcpy(payload + MIC_HEADER_BYTES, opus, length);
+
+    return sendMessageEnet(MIC_FRAME_TYPE, (short)(MIC_HEADER_BYTES + length), payload,
+                           CTRL_CHANNEL_MICROPHONE, 0, false) ? 0 : -1;
+}
